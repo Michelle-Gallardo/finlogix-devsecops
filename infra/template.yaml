@@ -1,0 +1,385 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: FinLogix Austral SpA - LogixPortal + LogixPay-API Multi-AZ con ALB (TI3062 U4)
+
+Parameters:
+  RepoUrl:
+    Type: String
+    Description: URL HTTPS del repositorio GitHub publico (termina en .git)
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t2.micro, t3.micro, t3.small]
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  UsarLabRole:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: "true = usa LabInstanceProfile de AWS Academy; false = crea rol propio de minimo privilegio"
+  CrearTrail:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+
+Conditions:
+  UsarRolPropio: !Equals [!Ref UsarLabRole, 'false']
+  ConTrail: !Equals [!Ref CrearTrail, 'true']
+
+Resources:
+  # ---------------- RED (VPC 10.20.0.0/16 en 2 AZ) ----------------
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: finlogix-vpc}]
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{Key: Name, Value: finlogix-igw}]
+
+  AttachIGW:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  SubnetPublicaA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.20.1.0/24
+      AvailabilityZone: us-east-1a
+      Tags: [{Key: Name, Value: finlogix-publica-alb-a}]
+
+  SubnetPublicaB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.20.2.0/24
+      AvailabilityZone: us-east-1b
+      Tags: [{Key: Name, Value: finlogix-publica-alb-b}]
+
+  SubnetAppA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.20.11.0/24
+      AvailabilityZone: us-east-1a
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: finlogix-app-a}]
+
+  SubnetAppB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.20.12.0/24
+      AvailabilityZone: us-east-1b
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: finlogix-app-b}]
+
+  TablaRutas:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags: [{Key: Name, Value: finlogix-rutas}]
+
+  RutaInternet:
+    Type: AWS::EC2::Route
+    DependsOn: AttachIGW
+    Properties:
+      RouteTableId: !Ref TablaRutas
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  AsocPublicaA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SubnetPublicaA, RouteTableId: !Ref TablaRutas}
+  AsocPublicaB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SubnetPublicaB, RouteTableId: !Ref TablaRutas}
+  AsocAppA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SubnetAppA, RouteTableId: !Ref TablaRutas}
+  AsocAppB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SubnetAppB, RouteTableId: !Ref TablaRutas}
+
+  # ---------------- SECURITY GROUPS ENCADENADOS ----------------
+  SGAlb:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: ALB - solo HTTP publico
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: HTTP publico hacia el ALB}
+      Tags: [{Key: Name, Value: finlogix-sg-alb}]
+
+  SGApp:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Nodos de aplicacion - solo trafico desde el SG del ALB
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 8080, ToPort: 8080, SourceSecurityGroupId: !Ref SGAlb, Description: Frontend solo desde ALB}
+        - {IpProtocol: tcp, FromPort: 5000, ToPort: 5000, SourceSecurityGroupId: !Ref SGAlb, Description: Backend solo desde ALB}
+      Tags: [{Key: Name, Value: finlogix-sg-app}]
+
+  # ---------------- SECRETOS (Secrets Manager) ----------------
+  SecretoCredencialesApp:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub '${AWS::StackName}/app-credenciales'
+      Description: Usuario y clave de LogixPay-API (generada automaticamente)
+      GenerateSecretString:
+        SecretStringTemplate: '{"username":"operador"}'
+        GenerateStringKey: password
+        PasswordLength: 20
+        ExcludePunctuation: true
+
+  SecretoJwt:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub '${AWS::StackName}/jwt-key'
+      Description: Llave de firma de tokens JWT
+      GenerateSecretString:
+        PasswordLength: 48
+        ExcludePunctuation: true
+
+  # ---------------- S3 RESPALDOS / ARTEFACTOS ----------------
+  BucketRespaldos:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      VersioningConfiguration: {Status: Enabled}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags: [{Key: Name, Value: finlogix-respaldos}]
+
+  # ---------------- AUDITORIA (CloudTrail) ----------------
+  BucketTrail:
+    Type: AWS::S3::Bucket
+    Condition: ConTrail
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      VersioningConfiguration: {Status: Enabled}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  PoliticaBucketTrail:
+    Type: AWS::S3::BucketPolicy
+    Condition: ConTrail
+    Properties:
+      Bucket: !Ref BucketTrail
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AWSCloudTrailAclCheck
+            Effect: Allow
+            Principal: {Service: cloudtrail.amazonaws.com}
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt BucketTrail.Arn
+          - Sid: AWSCloudTrailWrite
+            Effect: Allow
+            Principal: {Service: cloudtrail.amazonaws.com}
+            Action: s3:PutObject
+            Resource: !Sub '${BucketTrail.Arn}/AWSLogs/${AWS::AccountId}/*'
+            Condition:
+              StringEquals: {'s3:x-amz-acl': bucket-owner-full-control}
+
+  Trail:
+    Type: AWS::CloudTrail::Trail
+    Condition: ConTrail
+    DependsOn: PoliticaBucketTrail
+    Properties:
+      TrailName: !Sub '${AWS::StackName}-trail'
+      S3BucketName: !Ref BucketTrail
+      IsLogging: true
+      IsMultiRegionTrail: true
+      IncludeGlobalServiceEvents: true
+      EnableLogFileValidation: true
+
+  # ---------------- IAM (solo si UsarLabRole = false) ----------------
+  RolNodos:
+    Type: AWS::IAM::Role
+    Condition: UsarRolPropio
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: finlogix-minimo-privilegio
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: [!Ref SecretoCredencialesApp, !Ref SecretoJwt]
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub '${BucketRespaldos.Arn}/*'
+
+  PerfilNodos:
+    Type: AWS::IAM::InstanceProfile
+    Condition: UsarRolPropio
+    Properties:
+      Roles: [!Ref RolNodos]
+
+  # ---------------- COMPUTO (2 nodos, 1 por AZ) ----------------
+  PlantillaNodos:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Name: !If [UsarRolPropio, !Ref PerfilNodos, LabInstanceProfile]
+        MetadataOptions:
+          HttpEndpoint: enabled
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: {VolumeSize: 16, VolumeType: gp3, Encrypted: true}
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -e
+            dnf install -y docker git
+            systemctl enable --now docker
+            TOKEN=$(curl -s -X PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
+            AZ=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/placement/availability-zone)
+            CRED=$(aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id ${SecretoCredencialesApp} --query SecretString --output text)
+            APP_PASSWORD=$(echo "$CRED" | python3 -c 'import sys,json; print(json.load(sys.stdin)["password"])')
+            JWT_SECRET=$(aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id ${SecretoJwt} --query SecretString --output text)
+            git clone --depth 1 ${RepoUrl} /opt/app
+            docker build -t logixpay-api /opt/app/backend
+            docker build -t logixportal /opt/app/frontend
+            docker run -d --name api --restart always -p 5000:5000 -e APP_PASSWORD="$APP_PASSWORD" -e JWT_SECRET="$JWT_SECRET" -e NODE_NAME="$AZ" logixpay-api
+            docker run -d --name portal --restart always -p 8080:8080 logixportal
+
+  NodoA:
+    Type: AWS::EC2::Instance
+    DependsOn: RutaInternet
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref PlantillaNodos
+        Version: !GetAtt PlantillaNodos.LatestVersionNumber
+      SubnetId: !Ref SubnetAppA
+      SecurityGroupIds: [!Ref SGApp]
+      Tags: [{Key: Name, Value: finlogix-nodo-a}]
+
+  NodoB:
+    Type: AWS::EC2::Instance
+    DependsOn: RutaInternet
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref PlantillaNodos
+        Version: !GetAtt PlantillaNodos.LatestVersionNumber
+      SubnetId: !Ref SubnetAppB
+      SecurityGroupIds: [!Ref SGApp]
+      Tags: [{Key: Name, Value: finlogix-nodo-b}]
+
+  # ---------------- BALANCEADOR (ALB) ----------------
+  ALB:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub '${AWS::StackName}-alb'
+      Scheme: internet-facing
+      Type: application
+      Subnets: [!Ref SubnetPublicaA, !Ref SubnetPublicaB]
+      SecurityGroups: [!Ref SGAlb]
+      LoadBalancerAttributes:
+        - {Key: routing.http.drop_invalid_header_fields.enabled, Value: 'true'}
+
+  TGFrontend:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref VPC
+      Protocol: HTTP
+      Port: 8080
+      TargetType: instance
+      HealthCheckPath: /
+      HealthCheckIntervalSeconds: 10
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      TargetGroupAttributes:
+        - {Key: deregistration_delay.timeout_seconds, Value: '30'}
+      Targets:
+        - {Id: !Ref NodoA, Port: 8080}
+        - {Id: !Ref NodoB, Port: 8080}
+
+  TGBackend:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref VPC
+      Protocol: HTTP
+      Port: 5000
+      TargetType: instance
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 10
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      TargetGroupAttributes:
+        - {Key: deregistration_delay.timeout_seconds, Value: '30'}
+      Targets:
+        - {Id: !Ref NodoA, Port: 5000}
+        - {Id: !Ref NodoB, Port: 5000}
+
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ALB
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - {Type: forward, TargetGroupArn: !Ref TGFrontend}
+
+  ReglaApi:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref Listener
+      Priority: 10
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig:
+            Values: ['/api/*', '/health']
+      Actions:
+        - {Type: forward, TargetGroupArn: !Ref TGBackend}
+
+Outputs:
+  UrlALB:
+    Description: URL publica de la plataforma
+    Value: !Sub 'http://${ALB.DNSName}'
+  BucketRespaldos:
+    Value: !Ref BucketRespaldos
+  SecretoApp:
+    Value: !Ref SecretoCredencialesApp
+  NodoAId:
+    Value: !Ref NodoA
+  NodoBId:
+    Value: !Ref NodoB

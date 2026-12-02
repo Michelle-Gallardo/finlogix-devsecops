@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LogixPortal - FinLogix Austral</title>
+<style>
+  body { font-family: Arial, sans-serif; background: #f2f5f9; margin: 0; }
+  header { background: #12355b; color: #fff; padding: 16px 24px; }
+  main { max-width: 760px; margin: 24px auto; background: #fff; padding: 24px; border-radius: 8px; }
+  input, button { padding: 8px; margin: 4px 0; font-size: 14px; }
+  button { background: #12355b; color: #fff; border: 0; border-radius: 4px; cursor: pointer; }
+  table { width: 100%; border-collapse: collapse; margin-top: 12px; }
+  th, td { border: 1px solid #ccd; padding: 6px; text-align: left; font-size: 13px; }
+  #estado { color: #555; font-size: 13px; }
+</style>
+</head>
+<body>
+<header><h2>LogixPortal · Transportistas y Clientes</h2></header>
+<main>
+  <p id="estado">Comprobando API...</p>
+  <h3>Iniciar sesión</h3>
+  <input id="usuario" placeholder="Usuario" value="operador"><br>
+  <input id="clave" type="password" placeholder="Contraseña"><br>
+  <button onclick="ingresar()">Ingresar</button>
+  <button onclick="cargar()">Ver liquidaciones</button>
+  <div id="resultado"></div>
+</main>
+<script>
+  let token = "";
+  fetch("/health").then(r => r.json())
+    .then(d => document.getElementById("estado").textContent = "API OK · atendido por nodo: " + d.nodo)
+    .catch(() => document.getElementById("estado").textContent = "API no disponible");
+
+  function ingresar() {
+    fetch("/api/v1/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: document.getElementById("usuario").value,
+                             password: document.getElementById("clave").value })
+    }).then(r => r.json()).then(d => {
+      token = d.token || "";
+      document.getElementById("resultado").textContent = token ? "Sesión iniciada (nodo " + d.nodo + ")" : (d.error || "Error");
+    });
+  }
+
+  function cargar() {
+    fetch("/api/v1/liquidaciones", { headers: { "Authorization": "Bearer " + token } })
+      .then(r => r.json()).then(d => {
+        const div = document.getElementById("resultado");
+        if (!d.liquidaciones) { div.textContent = d.error || "Error"; return; }
+        let html = "<p>Atendido por nodo: " + d.nodo + "</p><table><tr><th>ID</th><th>Transportista</th><th>Guía</th><th>Monto CLP</th><th>Estado</th></tr>";
+        d.liquidaciones.forEach(l => {
+          html += "<tr><td>" + l.id + "</td><td>" + l.transportista + "</td><td>" + l.guia + "</td><td>" + l.monto_clp.toLocaleString("es-CL") + "</td><td>" + l.estado + "</td></tr>";
+        });
+        div.innerHTML = html + "</table>";
+      });
+  }
+</script>
+</body>
+</html>
