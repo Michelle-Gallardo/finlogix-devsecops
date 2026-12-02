@@ -4,4 +4,6 @@ Integrantes: Michelle Gallardo, Victor Carcamo
 - frontend/  LogixPortal (Nginx no-root)
 - infra/     Plantilla AWS CloudFormation Multi-AZ
 - .github/workflows/  Pipeline con Gitleaks, Checkov/cfn-lint y Trivy
+
+
 Despliegue: automatico con cada push a main (region us-east-1).
