@@ -1,0 +1,101 @@
+name: DevSecOps FinLogix
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: us-east-1
+  STACK_NAME: finlogix-stack
+
+jobs:
+  gate1-gitleaks:
+    name: "Gate 1 - Gitleaks (secretos)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  gate2-iac:
+    name: "Gate 2 - cfn-lint + Checkov (IaC)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install cfn-lint checkov
+      - name: cfn-lint (falla solo con errores)
+        run: |
+          set +e
+          cfn-lint infra/template.yaml
+          rc=$?
+          set -e
+          if [ $rc -eq 1 ] || [ $((rc & 2)) -ne 0 ]; then echo "cfn-lint encontro ERRORES"; exit 1; fi
+          echo "cfn-lint sin errores"
+      - name: Checkov (controles de seguridad obligatorios)
+        run: >
+          checkov -f infra/template.yaml --framework cloudformation --compact
+          --check CKV_AWS_24,CKV_AWS_25,CKV_AWS_277,CKV_AWS_19,CKV_AWS_21,CKV_AWS_53,CKV_AWS_54,CKV_AWS_55,CKV_AWS_56,CKV_AWS_79,CKV_AWS_36,CKV_AWS_67
+
+  gate3-trivy:
+    name: "Gate 3 - Trivy (imagenes Docker)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Construir imagenes
+        run: |
+          docker build -t logixpay-api:${{ github.sha }} ./backend
+          docker build -t logixportal:${{ github.sha }} ./frontend
+      - name: Trivy backend (CRITICAL bloquea)
+        run: >
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:latest
+          image --scanners vuln --severity CRITICAL --ignore-unfixed --exit-code 1 --no-progress
+          logixpay-api:${{ github.sha }}
+      - name: Trivy frontend (CRITICAL bloquea)
+        run: >
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:latest
+          image --scanners vuln --severity CRITICAL --ignore-unfixed --exit-code 1 --no-progress
+          logixportal:${{ github.sha }}
+
+  deploy:
+    name: "Despliegue en AWS (CloudFormation)"
+    needs: [gate1-gitleaks, gate2-iac, gate3-trivy]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Desplegar stack
+        run: |
+          aws cloudformation deploy \
+            --template-file infra/template.yaml \
+            --stack-name $STACK_NAME \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --no-fail-on-empty-changeset \
+            --parameter-overrides RepoUrl=${{ github.server_url }}/${{ github.repository }}.git
+      - name: Mostrar salidas del stack
+        run: aws cloudformation describe-stacks --stack-name $STACK_NAME --query "Stacks[0].Outputs" --output table
+      - name: Respaldar IaC y artefactos en S3 (CP-9)
+        run: |
+          BUCKET=$(aws cloudformation describe-stacks --stack-name $STACK_NAME \
+            --query "Stacks[0].Outputs[?OutputKey=='BucketRespaldos'].OutputValue" --output text)
+          tar czf artefactos-${{ github.sha }}.tgz backend frontend infra
+          aws s3 cp infra/template.yaml s3://$BUCKET/iac/template.yaml
+          aws s3 cp artefactos-${{ github.sha }}.tgz s3://$BUCKET/releases/artefactos-${{ github.sha }}.tgz
+          echo "Respaldo guardado en s3://$BUCKET (versionado y cifrado)"
